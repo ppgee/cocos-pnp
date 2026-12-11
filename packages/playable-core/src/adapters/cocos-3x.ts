@@ -20,28 +20,44 @@ export function buildCocos3xLoaderScript(): string {
   return `(function(){
   var H=window.__PLAYABLE_VFS_HELPER__;
   if(!H) return;
-  var res=H.res,getRes=H.getRes,findPrefix=H.findPrefix,b64ToBuf=H.b64ToBuf,b64ToBlob=H.b64ToBlob;
+  var res=H.res,findKey=H.findKey,getRes=H.getRes,findPrefix=H.findPrefix,b64ToBuf=H.b64ToBuf,b64ToBlob=H.b64ToBlob;
   function evalRes(key){
     if(!key||res[key]==null) return;
     (0,eval)(res[key]);
   }
   evalRes(findPrefix('src/polyfills.bundle'));
   evalRes(findPrefix('src/system.bundle'));
-  if(window.System&&window.System.constructor&&window.System.constructor.prototype){
-    var proto=window.System.constructor.prototype;
-    var origCreate=proto.createScript;
-    if(origCreate){
-      proto.createScript=function(url){
-        var hit=getRes(url);
-        if(hit!=null){
-          var s=document.createElement('script');
-          s.async=true;
-          s.crossOrigin='anonymous';
-          s.text=hit;
-          setTimeout(function(){s.dispatchEvent(new Event('load'));},0);
-          return s;
+  if(window.System){
+    var proto=Object.getPrototypeOf(window.System);
+    var target=(proto&&proto!==Object.prototype&&typeof proto.instantiate==='function')?proto:(typeof window.System.instantiate==='function'?window.System:null);
+    if(target){
+      var origInstantiate=target.instantiate;
+      target.instantiate=function(url,parentUrl){
+        if(this.registerRegistry&&this.registerRegistry[url]){
+          return origInstantiate.call(this,url,parentUrl);
         }
-        return origCreate.call(this,url);
+        var key=findKey(url);
+        var hit=(key&&/\\.(?:m|c)?js$/i.test(key))?res[key]:null;
+        if(hit!=null){
+          var err=null;
+          var onErr=function(ev){
+            err=(ev&&ev.error)||new Error((ev&&ev.message)||('Error executing '+url));
+          };
+          var s=document.createElement('script');
+          s.text=hit;
+          window.addEventListener('error',onErr);
+          try{
+            (document.head||document.documentElement).appendChild(s);
+          }catch(e){
+            err=e;
+          }finally{
+            if(s.parentNode) s.parentNode.removeChild(s);
+            window.removeEventListener('error',onErr);
+          }
+          if(err) return Promise.reject(err);
+          return Promise.resolve(this.getRegister(url));
+        }
+        return origInstantiate.call(this,url,parentUrl);
       };
     }
   }

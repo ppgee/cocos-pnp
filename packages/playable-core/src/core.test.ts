@@ -987,4 +987,416 @@ document.getElementById('cta').addEventListener('click', () => window.playable.c
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('fires VFS XHR onload/readystatechange once (no audio double-decode), resolves fetch(new URL), and prefers longest VFS suffix (#51)', async () => {
+    const srcDir = path.join(tmpDir, 'vfs-xhr-audio-reg');
+    const outDir = path.join(tmpDir, 'out-vfs-xhr-audio-reg');
+    await fs.mkdir(path.join(srcDir, 'assets', 'audio'), { recursive: true });
+    await fs.mkdir(path.join(srcDir, 'assets', 'main'), { recursive: true });
+    await fs.mkdir(path.join(srcDir, 'cocos-js'), { recursive: true });
+
+    await fs.writeFile(path.join(srcDir, 'assets', 'audio', 'sfx.wav'), TINY_WAV);
+    await fs.writeFile(path.join(srcDir, 'assets', 'level.json'), JSON.stringify({ ok: true, score: 42 }));
+    await fs.writeFile(path.join(srcDir, 'assets', 'main', 'index.js'), '/* bundle index */');
+    await fs.writeFile(path.join(srcDir, 'index.js'), '/* root index */');
+    await fs.writeFile(path.join(srcDir, 'cocos-js', 'spine.wasm.js'), '/* spine wasm glue */');
+    await fs.writeFile(path.join(srcDir, 'cocos-js', 'spine.a1b2c.wasm'), Buffer.from([0x00, 0x61, 0x73, 0x6d]));
+
+    await fs.writeFile(
+      path.join(srcDir, 'index.html'),
+      `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <style>html, body { margin: 0; width: 100%; height: 100%; background: #102040; }</style>
+</head>
+<body>
+  <canvas id="c" width="390" height="400" style="width:100%;height:100%;display:block;"></canvas>
+  <button id="cta" data-playable-cta style="position:fixed;bottom:20px;left:20px;padding:12px 24px;">Install</button>
+  <script>
+    window.playable.init({
+      onStart: function () {
+        var H = window.__PLAYABLE_VFS_HELPER__;
+        if (!H) throw new Error('Missing VFS helper');
+
+        // 1. Longest suffix match even when shorter key appears before longer key in VFS
+        delete H.res['assets/main/index.js'];
+        H.res['assets/main/index.js'] = '/* bundle index */';
+        var matchedBundle = H.findKey('https://cdn.example.com/game_mintegral/assets/main/index.js');
+        if (matchedBundle !== 'assets/main/index.js') {
+          throw new Error('findKey suffix collision: got ' + matchedBundle);
+        }
+
+        // 2. Fuzzy .wasm lookup must only match .wasm binaries, never .wasm.js scripts
+        var matchedWasm = H.findKey('https://cdn.example.com/game_mintegral/cocos-js/spine.wasm');
+        if (matchedWasm !== 'cocos-js/spine.a1b2c.wasm') {
+          throw new Error('findKey wasm mismatch: got ' + matchedWasm);
+        }
+
+        var AudioCtx = window.AudioContext || window.webkitAudioContext;
+        var audioCtx = new AudioCtx();
+        var audioOnloadCalls = 0;
+        var audioDecodeOk = 0;
+        var audioDecodeErr = 0;
+        var audioAfterSendCalls = 0;
+        var jsonOnloadProp = 0;
+        var jsonLoadListener = 0;
+        var jsonRscProp = 0;
+        var jsonRscListener = 0;
+
+        var xhr1 = new XMLHttpRequest();
+        xhr1.open('GET', './assets/audio/sfx.wav', true);
+        xhr1.responseType = 'arraybuffer';
+        xhr1.onload = function (ev) {
+          audioOnloadCalls++;
+          if (!ev || ev.type !== 'load') throw new Error('Expected load Event on xhr1.onload');
+          if (xhr1.statusText !== 'OK') throw new Error('Expected statusText OK');
+          audioCtx.decodeAudioData(
+            xhr1.response,
+            function () { audioDecodeOk++; },
+            function (err) { audioDecodeErr++; console.error('decodeAudioData failed:', err); }
+          );
+        };
+        xhr1.send();
+
+        // onload assigned synchronously right after send()
+        var xhr2 = new XMLHttpRequest();
+        xhr2.open('GET', './assets/audio/sfx.wav', true);
+        xhr2.responseType = 'arraybuffer';
+        xhr2.send();
+        xhr2.onload = function () { audioAfterSendCalls++; };
+
+        // JSON XHR verifying both IDL properties and addEventListener fire once each
+        var xhr3 = new XMLHttpRequest();
+        xhr3.open('GET', './assets/level.json', true);
+        xhr3.responseType = 'json';
+        xhr3.onreadystatechange = function (ev) {
+          if (!ev || ev.type !== 'readystatechange') throw new Error('Expected readystatechange Event');
+          jsonRscProp++;
+        };
+        xhr3.addEventListener('readystatechange', function () { jsonRscListener++; });
+        xhr3.onload = function (ev) {
+          if (!ev || ev.type !== 'load') throw new Error('Expected load Event');
+          jsonOnloadProp++;
+        };
+        xhr3.addEventListener('load', function () { jsonLoadListener++; });
+        xhr3.send();
+
+        // fetch(new URL(...)) must hit VFS instead of falling through to network
+        var fetchPromise = fetch(new URL('./assets/level.json', 'https://playable.local/')).then(function (r) {
+          return r.json();
+        });
+
+        setTimeout(function () {
+          fetchPromise.then(function (fetchedJson) {
+            if (audioOnloadCalls !== 1) throw new Error('audioOnloadCalls=' + audioOnloadCalls);
+            if (audioDecodeOk !== 1 || audioDecodeErr !== 0) {
+              throw new Error('audioDecodeOk=' + audioDecodeOk + ', audioDecodeErr=' + audioDecodeErr);
+            }
+            if (audioAfterSendCalls !== 1) throw new Error('audioAfterSendCalls=' + audioAfterSendCalls);
+            if (jsonOnloadProp !== 1 || jsonLoadListener !== 1 || jsonRscProp !== 1 || jsonRscListener !== 1) {
+              throw new Error('JSON XHR counts mismatch: ' + JSON.stringify([jsonOnloadProp, jsonLoadListener, jsonRscProp, jsonRscListener]));
+            }
+            if (!fetchedJson || fetchedJson.score !== 42) throw new Error('fetch(new URL) failed');
+
+            var ctx = document.getElementById('c').getContext('2d');
+            ctx.fillStyle = '#142850';
+            ctx.fillRect(0, 0, 390, 400);
+            ctx.fillStyle = '#00e676';
+            ctx.fillRect(40, 40, 300, 260);
+            window.playable.ready();
+          });
+        }, 300);
+      }
+    });
+    document.getElementById('cta').addEventListener('click', function () {
+      window.playable.gameEnd();
+      window.playable.cta();
+    });
+  </script>
+</body>
+</html>`
+    );
+
+    const hasBrowser = Boolean(detectBrowserExecutable());
+    const res = await buildPlayable({
+      inputPath: srcDir,
+      outputDir: outDir,
+      channels: ['applovin', 'mintegral'],
+      validate: true,
+      staticOnly: !hasBrowser
+    });
+
+    assert.equal(res.allValid, true, JSON.stringify(res.artifacts.map((a) => a.validation?.channels[0]?.diagnostics), null, 2));
+    if (hasBrowser) {
+      for (const art of res.artifacts) {
+        const ch = art.validation!.channels[0];
+        assert.equal(ch.runtime.executed, true);
+        assert.equal(ch.runtime.pageErrors.length, 0, `${art.channel} pageErrors: ${ch.runtime.pageErrors.join('; ')}`);
+        assert.equal(ch.runtime.consoleErrors.length, 0, `${art.channel} consoleErrors: ${ch.runtime.consoleErrors.join('; ')}`);
+        assert.equal(ch.runtime.isBlankScreen, false);
+      }
+    }
+  });
+
+  it('atomically instantiates concurrent Cocos 3.x SystemJS Spine & chunk modules without registration overwrite (#51)', async () => {
+    const cocosDir = path.join(tmpDir, 'cocos-38x-spine-concurrent');
+    const outDir = path.join(tmpDir, 'out-cocos-38x-spine');
+    await fs.mkdir(path.join(cocosDir, 'src', 'chunks'), { recursive: true });
+    await fs.mkdir(path.join(cocosDir, 'cocos-js'), { recursive: true });
+    await fs.mkdir(path.join(cocosDir, 'assets', 'audio'), { recursive: true });
+
+    // Faithful minimal SystemJS 6.x runtime (script-load + system-core + global fallback + concurrent deps.map)
+    const systemBundleJs = `(function (global) {
+  function SystemJS() {
+    this._registry = Object.create(null);
+    this.registerRegistry = Object.create(null);
+  }
+  var proto = SystemJS.prototype;
+  var lastRegister;
+  proto.register = function (name, deps, declare) {
+    if (typeof name === 'string') {
+      this.registerRegistry[name] = [deps, declare];
+      return;
+    }
+    lastRegister = [name, deps];
+  };
+  proto.getRegister = function () {
+    var reg = lastRegister;
+    lastRegister = undefined;
+    return reg;
+  };
+  proto.createScript = function (url) {
+    var s = document.createElement('script');
+    s.async = true;
+    s.src = url;
+    return s;
+  };
+  proto.instantiate = function (url) {
+    if (this.registerRegistry[url]) return Promise.resolve(this.registerRegistry[url]);
+    var loader = this;
+    return new Promise(function (resolve, reject) {
+      var s = loader.createScript(url);
+      s.addEventListener('error', function () { reject(new Error('Failed ' + url)); });
+      s.addEventListener('load', function () {
+        if (s.parentNode) s.parentNode.removeChild(s);
+        resolve(loader.getRegister(url));
+      });
+      document.head.appendChild(s);
+    });
+  };
+  proto.resolve = function (id, parentUrl) {
+    if (this._importMap && this._importMap[id]) id = this._importMap[id];
+    var base = parentUrl || location.href;
+    return new URL(id, base).href;
+  };
+  proto._load = function (id, parentUrl) {
+    var loader = this;
+    if (this._registry[id]) return this._registry[id];
+    var ns = Object.create(null);
+    var p = Promise.resolve()
+      .then(function () { return loader.instantiate(id, parentUrl); })
+      .then(function (reg) {
+        if (!reg) throw new Error('Module did not instantiate: ' + id);
+        var deps = reg[0], declare = reg[1];
+        var declared = declare(function (k, v) {
+          if (typeof k === 'object') Object.assign(ns, k);
+          else ns[k] = v;
+        }, { id: id, import: function (spec) { return loader.import(spec, id); } });
+        var setters = declared.setters || [];
+        return Promise.all(deps.map(function (dep, i) {
+          return loader._load(loader.resolve(dep, id), id).then(function (depLoad) {
+            if (setters[i]) setters[i](depLoad.ns);
+          });
+        })).then(function () {
+          if (declared.execute) return declared.execute();
+        }).then(function () {
+          return { id: id, ns: ns };
+        });
+      });
+    this._registry[id] = p;
+    return p;
+  };
+  proto.import = function (spec, parentUrl) {
+    var url = this.resolve(spec, parentUrl);
+    return this._load(url, parentUrl).then(function (l) { return l.ns; });
+  };
+  var sys = new SystemJS();
+  sys._importMap = { cc: './cocos-js/cc.js' };
+  global.System = sys;
+})(window);`;
+
+    await fs.writeFile(path.join(cocosDir, 'src', 'polyfills.bundle.js'), 'window.__POLY__ = true;');
+    await fs.writeFile(path.join(cocosDir, 'src', 'system.bundle.js'), systemBundleJs);
+    await fs.writeFile(path.join(cocosDir, 'src', 'import-map.json'), JSON.stringify({ imports: { cc: './cocos-js/cc.js' } }));
+    await fs.writeFile(path.join(cocosDir, 'src', 'settings.json'), JSON.stringify({ plugins: { jsList: [] } }));
+    await fs.writeFile(path.join(cocosDir, 'assets', 'audio', 'bgm.wav'), TINY_WAV);
+
+    // Concurrent cocos-js Spine & helper dependencies (both static deps array & dynamic Promise.all System.import)
+    await fs.writeFile(
+      path.join(cocosDir, 'cocos-js', 'spine-wasm.js'),
+      `System.register([], function (_export) {
+        return { execute: function () { _export('initSpineWasm', function () { return Promise.resolve('SPINE_WASM_READY'); }); } };
+      });`
+    );
+    await fs.writeFile(
+      path.join(cocosDir, 'cocos-js', 'spine-helper.js'),
+      `System.register([], function (_export) {
+        return { execute: function () { _export('helperName', 'SPINE_HELPER_OK'); } };
+      });`
+    );
+    await fs.writeFile(
+      path.join(cocosDir, 'cocos-js', 'spine-runtime.js'),
+      `System.register([], function (_export) {
+        return { execute: function () { _export('runtimeTag', 'SPINE_RUNTIME_OK'); } };
+      });`
+    );
+    await fs.writeFile(
+      path.join(cocosDir, 'cocos-js', 'audio-helper.js'),
+      `System.register([], function (_export) {
+        return { execute: function () { _export('audioTag', 'AUDIO_HELPER_OK'); } };
+      });`
+    );
+    await fs.writeFile(
+      path.join(cocosDir, 'cocos-js', 'cc.js'),
+      `System.register(['./spine-wasm.js', './spine-helper.js'], function (_export, _ctx) {
+        var spineWasm, spineHelper;
+        return {
+          setters: [
+            function (m) { spineWasm = m; },
+            function (m) { spineHelper = m; }
+          ],
+          execute: function () {
+            if (!spineWasm || typeof spineWasm.initSpineWasm !== 'function') {
+              throw new Error('Spine WASM export corrupted: ' + JSON.stringify(spineWasm));
+            }
+            if (!spineHelper || spineHelper.helperName !== 'SPINE_HELPER_OK') {
+              throw new Error('Spine helper export corrupted: ' + JSON.stringify(spineHelper));
+            }
+            var readyPromise = Promise.all([
+              spineWasm.initSpineWasm(),
+              _ctx.import('./spine-runtime.js'),
+              _ctx.import('./audio-helper.js')
+            ]).then(function (arr) {
+              if (arr[0] !== 'SPINE_WASM_READY' || arr[1].runtimeTag !== 'SPINE_RUNTIME_OK' || arr[2].audioTag !== 'AUDIO_HELPER_OK') {
+                throw new Error('Concurrent dynamic cocos-js imports corrupted');
+              }
+              return true;
+            });
+            window.cc = {
+              path: { basename: function (p) { return p.split('/').pop(); } },
+              assetManager: { downloader: { register: function () {} } },
+              __spineReady: readyPromise
+            };
+            _export('cc', window.cc);
+          }
+        };
+      });`
+    );
+
+    // Also test concurrent non-cocos-js chunks under src/chunks/
+    await fs.writeFile(
+      path.join(cocosDir, 'src', 'chunks', 'chunk-a.js'),
+      `System.register([], function (_export) { return { execute: function () { _export('chunkA', 'OK_A'); } }; });`
+    );
+    await fs.writeFile(
+      path.join(cocosDir, 'src', 'chunks', 'chunk-b.js'),
+      `System.register([], function (_export) { return { execute: function () { _export('chunkB', 'OK_B'); } }; });`
+    );
+    await fs.writeFile(
+      path.join(cocosDir, 'index.js'),
+      `System.register(['./src/chunks/chunk-a.js', './src/chunks/chunk-b.js'], function () {
+        var a, b;
+        return {
+          setters: [function (m) { a = m; }, function (m) { b = m; }],
+          execute: function () {
+            if (!a || a.chunkA !== 'OK_A' || !b || b.chunkB !== 'OK_B') {
+              throw new Error('Concurrent src/chunks exports corrupted: ' + JSON.stringify({ a: a, b: b }));
+            }
+            window.cc.__spineReady.then(function () {
+              var AudioCtx = window.AudioContext || window.webkitAudioContext;
+              var ctx = new AudioCtx();
+              var xhr = new XMLHttpRequest();
+              var onloadCalls = 0;
+              xhr.open('GET', './assets/audio/bgm.wav', true);
+              xhr.responseType = 'arraybuffer';
+              xhr.onload = function () {
+                onloadCalls++;
+                ctx.decodeAudioData(
+                  xhr.response,
+                  function () {
+                    if (onloadCalls !== 1) throw new Error('Audio onload fired ' + onloadCalls + ' times');
+                    var c = document.getElementById('GameCanvas');
+                    var g = c.getContext('2d');
+                    g.fillStyle = '#1b263b';
+                    g.fillRect(0, 0, c.width, c.height);
+                    g.fillStyle = '#00e676';
+                    g.fillRect(40, 40, 280, 240);
+                    window.playable.ready();
+                  },
+                  function (err) {
+                    console.error('Audio decode error:', err);
+                  }
+                );
+              };
+              xhr.send();
+            });
+          }
+        };
+      });`
+    );
+
+    await fs.writeFile(
+      path.join(cocosDir, 'index.html'),
+      `<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>html, body { margin: 0; width: 100%; height: 100%; background: #102040; }</style>
+</head>
+<body>
+  <canvas id="GameCanvas" width="390" height="400" style="width:100%;height:100%;display:block;"></canvas>
+  <button id="cta" data-playable-cta onclick="window.playable&&window.playable.gameEnd();window.playable&&window.playable.cta();" style="position:fixed;bottom:20px;left:20px;padding:12px 24px;">Install</button>
+  <script type="systemjs-importmap" src="src/import-map.json"></script>
+  <script src="src/system.bundle.js"></script>
+</body>
+</html>`
+    );
+
+    const hasBrowser = Boolean(detectBrowserExecutable());
+    const result = await buildPlayable({
+      inputPath: cocosDir,
+      outputDir: outDir,
+      channels: ['applovin', 'mintegral', 'google'],
+      validate: true,
+      staticOnly: !hasBrowser
+    });
+
+    assert.equal(result.engine, 'cocos-3x');
+    assert.equal(
+      result.allValid,
+      true,
+      JSON.stringify(result.artifacts.map((a) => ({ ch: a.channel, diag: a.validation?.channels[0]?.diagnostics })), null, 2)
+    );
+
+    const applovinArt = result.artifacts.find((a) => a.channel === 'applovin')!;
+    const applovinHtml = await fs.readFile(applovinArt.outputPath, 'utf-8');
+    assert.ok(applovinHtml.includes('target.instantiate='), 'Cocos 3.x boot should patch SystemJS instantiate atomically');
+    assert.equal(applovinHtml.includes('proto.createScript='), false, 'Cocos 3.x boot should no longer defer load events in createScript');
+
+    if (hasBrowser) {
+      for (const art of result.artifacts) {
+        const ch = art.validation!.channels[0];
+        assert.equal(ch.runtime.executed, true, `${art.channel} runtime should execute`);
+        assert.equal(ch.runtime.pageErrors.length, 0, `${art.channel} pageErrors: ${ch.runtime.pageErrors.join('; ')}`);
+        assert.equal(ch.runtime.consoleErrors.length, 0, `${art.channel} consoleErrors: ${ch.runtime.consoleErrors.join('; ')}`);
+        assert.equal(ch.runtime.isBlankScreen, false, `${art.channel} should render non-blank canvas`);
+      }
+      const mtgArt = result.artifacts.find((a) => a.channel === 'mintegral')!;
+      assert.ok(
+        mtgArt.validation!.channels[0].runtime.lifecycleEvents.includes('gameReady'),
+        'Mintegral playable should complete Spine + audio init and invoke gameReady()'
+      );
+    }
+  });
 });
