@@ -61,13 +61,15 @@ export function buildBrowserVfsShim(): string {
     if(!raw||raw.indexOf('data:')===0||raw.indexOf('blob:')===0) return null;
     var clean=normalizeUrl(raw);
     if(res[clean]!==undefined) return clean;
+    var best=null;
     for(var k in res){
-      if(clean===k||clean.endsWith('/'+k)) return k;
+      if((clean===k||clean.endsWith('/'+k))&&(best===null||k.length>best.length)) best=k;
     }
-    if(clean.indexOf('.wasm')!==-1){
+    if(best!==null) return best;
+    if(/\\.wasm$/i.test(clean)){
       var base=clean.split('/').pop().replace(/\\.[a-f0-9]+\\.wasm$/i,'.wasm').replace(/\\.wasm$/i,'');
       for(var wk in res){
-        if(wk.indexOf('.wasm')!==-1&&wk.indexOf(base)!==-1) return wk;
+        if(/\\.wasm$/i.test(wk)&&wk.indexOf(base)!==-1) return wk;
       }
     }
     return null;
@@ -99,7 +101,7 @@ export function buildBrowserVfsShim(): string {
   var origFetch=window.fetch;
   if(origFetch){
     window.fetch=function(input,init){
-      var url=typeof input==='string'?input:(input&&input.url)||'';
+      var url=typeof input==='string'?input:(input&&(input.url||input.href))||'';
       var hit=getRes(url);
       if(hit!=null){
         var isData=hit.indexOf('data:')===0;
@@ -146,15 +148,19 @@ export function buildBrowserVfsShim(): string {
         try{
           Object.defineProperty(self,'readyState',{configurable:true,value:4});
           Object.defineProperty(self,'status',{configurable:true,value:200});
+          Object.defineProperty(self,'statusText',{configurable:true,value:'OK'});
           Object.defineProperty(self,'response',{configurable:true,value:out});
           if(typeof out==='string') Object.defineProperty(self,'responseText',{configurable:true,value:out});
         }catch(_){}
         setTimeout(function(){
-          if(typeof self.onreadystatechange==='function') self.onreadystatechange();
-          if(typeof self.onload==='function') self.onload();
           if(typeof self.dispatchEvent==='function'){
+            self.dispatchEvent(new Event('readystatechange'));
             self.dispatchEvent(new Event('load'));
             self.dispatchEvent(new Event('loadend'));
+          }else{
+            if(typeof self.onreadystatechange==='function') self.onreadystatechange();
+            if(typeof self.onload==='function') self.onload();
+            if(typeof self.onloadend==='function') self.onloadend();
           }
         },0);
         return;

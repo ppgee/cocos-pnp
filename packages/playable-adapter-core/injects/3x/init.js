@@ -219,24 +219,50 @@ window.__adapter_init = function () {
   }
 
   function __adapter_init_js() {
-    const _createScript = System.__proto__.createScript
-    System.__proto__.createScript = function (url) {
-      let baseUrl = url.replace(__adapter_get_base_url(), '')
-      let res = __adapter_get_script(baseUrl)
+    const proto = Object.getPrototypeOf(System);
+    const _instantiate = proto && proto.instantiate;
+    if (!_instantiate) {
+      return;
+    }
+    proto.instantiate = function (url, firstParentUrl) {
+      if ((this.registerRegistry && this.registerRegistry[url]) || /\.(?:wasm|json|css)(?:[?#]|$)/i.test(url)) {
+        return _instantiate.call(this, url, firstParentUrl);
+      }
+      let baseUrl = url.replace(__adapter_get_base_url(), '');
+      let res = __adapter_get_script(baseUrl);
       if (!res) {
-        console.error(`${url} 找不到资源`)
-        return _createScript.call(this, url)
+        return _instantiate.call(this, url, firstParentUrl);
       }
 
-      // Use inline <script> instead of URL.createObjectURL(blob) to satisfy Google/Meta strict CSP (#16/#18/#26)
-      const script = document.createElement('script')
-      script.async = true
-      script.crossOrigin = 'anonymous'
-      script.text = res
-      setTimeout(() => {
-        script.dispatchEvent(new Event('load'))
-      }, 0)
-      return script
+      // Execute inline <script> synchronously and capture System.getRegister() atomically
+      // to avoid concurrent chunk registration overwrites while staying Google/Meta CSP safe (#16/#18/#26/#51)
+      let err = null;
+      const onErr = function (ev) {
+        err = (ev && ev.error) || new Error((ev && ev.message) || ('Error executing ' + url));
+      };
+      let maskedReady = false;
+      if (typeof document !== 'undefined' && document.readyState === 'loading') {
+        try {
+          Object.defineProperty(document, 'readyState', { configurable: true, value: 'interactive' });
+          maskedReady = true;
+        } catch (_) {}
+      }
+      const script = document.createElement('script');
+      script.text = res;
+      window.addEventListener('error', onErr);
+      try {
+        (document.head || document.documentElement).appendChild(script);
+      } catch (e) {
+        err = e;
+      } finally {
+        if (maskedReady) { try { delete document.readyState; } catch (_) {} }
+        if (script.parentNode) script.parentNode.removeChild(script);
+        window.removeEventListener('error', onErr);
+      }
+      if (err) {
+        return Promise.reject(err);
+      }
+      return Promise.resolve(this.getRegister(url));
     };
   }
 
@@ -463,18 +489,26 @@ window.__adapter_init = function () {
 
   __adapter_init_js();
 
-  let prepareLoad = Promise.resolve()
-  const importsKeys = Object.keys(__adapter_get_imports())
-  for (let index = importsKeys.length - 1; index >= 0; index--) {
-    const key = importsKeys[index];
-    prepareLoad = prepareLoad.then(() => System.import(key))
+  function __adapter_start_boot() {
+    let prepareLoad = Promise.resolve()
+    const importsKeys = Object.keys(__adapter_get_imports())
+    for (let index = importsKeys.length - 1; index >= 0; index--) {
+      const key = importsKeys[index];
+      prepareLoad = prepareLoad.then(() => System.import(key))
+    }
+
+    prepareLoad.then(() => {
+      __adapter_init_cc()
+      __adapter_init_plugins()
+      System.import('./' + __adapter_get_path('index')).catch((err) => {
+        console.error(err);
+      })
+    })
   }
 
-  prepareLoad.then(() => {
-    __adapter_init_cc()
-    __adapter_init_plugins()
-    System.import('./' + __adapter_get_path('index')).catch((err) => {
-      console.error(err);
-    })
-  })
+  if (typeof document !== 'undefined' && document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', __adapter_start_boot, { once: true });
+  } else {
+    __adapter_start_boot();
+  }
 };
