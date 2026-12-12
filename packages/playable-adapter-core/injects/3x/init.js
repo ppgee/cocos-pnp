@@ -240,6 +240,13 @@ window.__adapter_init = function () {
       const onErr = function (ev) {
         err = (ev && ev.error) || new Error((ev && ev.message) || ('Error executing ' + url));
       };
+      let maskedReady = false;
+      if (typeof document !== 'undefined' && document.readyState === 'loading') {
+        try {
+          Object.defineProperty(document, 'readyState', { configurable: true, value: 'interactive' });
+          maskedReady = true;
+        } catch (_) {}
+      }
       const script = document.createElement('script');
       script.text = res;
       window.addEventListener('error', onErr);
@@ -248,6 +255,7 @@ window.__adapter_init = function () {
       } catch (e) {
         err = e;
       } finally {
+        if (maskedReady) { try { delete document.readyState; } catch (_) {} }
         if (script.parentNode) script.parentNode.removeChild(script);
         window.removeEventListener('error', onErr);
       }
@@ -481,18 +489,26 @@ window.__adapter_init = function () {
 
   __adapter_init_js();
 
-  let prepareLoad = Promise.resolve()
-  const importsKeys = Object.keys(__adapter_get_imports())
-  for (let index = importsKeys.length - 1; index >= 0; index--) {
-    const key = importsKeys[index];
-    prepareLoad = prepareLoad.then(() => System.import(key))
+  function __adapter_start_boot() {
+    let prepareLoad = Promise.resolve()
+    const importsKeys = Object.keys(__adapter_get_imports())
+    for (let index = importsKeys.length - 1; index >= 0; index--) {
+      const key = importsKeys[index];
+      prepareLoad = prepareLoad.then(() => System.import(key))
+    }
+
+    prepareLoad.then(() => {
+      __adapter_init_cc()
+      __adapter_init_plugins()
+      System.import('./' + __adapter_get_path('index')).catch((err) => {
+        console.error(err);
+      })
+    })
   }
 
-  prepareLoad.then(() => {
-    __adapter_init_cc()
-    __adapter_init_plugins()
-    System.import('./' + __adapter_get_path('index')).catch((err) => {
-      console.error(err);
-    })
-  })
+  if (typeof document !== 'undefined' && document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', __adapter_start_boot, { once: true });
+  } else {
+    __adapter_start_boot();
+  }
 };

@@ -43,6 +43,13 @@ export function buildCocos3xLoaderScript(): string {
           var onErr=function(ev){
             err=(ev&&ev.error)||new Error((ev&&ev.message)||('Error executing '+url));
           };
+          var maskedReady=false;
+          if(typeof document!=='undefined'&&document.readyState==='loading'){
+            try{
+              Object.defineProperty(document,'readyState',{configurable:true,value:'interactive'});
+              maskedReady=true;
+            }catch(_){}
+          }
           var s=document.createElement('script');
           s.text=hit;
           window.addEventListener('error',onErr);
@@ -51,6 +58,7 @@ export function buildCocos3xLoaderScript(): string {
           }catch(e){
             err=e;
           }finally{
+            if(maskedReady){try{delete document.readyState;}catch(_){}}
             if(s.parentNode) s.parentNode.removeChild(s);
             window.removeEventListener('error',onErr);
           }
@@ -61,98 +69,105 @@ export function buildCocos3xLoaderScript(): string {
       };
     }
   }
-  var importMapKey=findPrefix('src/import-map');
-  var imports=importMapKey?JSON.parse(res[importMapKey]).imports||{}:{};
-  var chain=Promise.resolve();
-  var keys=Object.keys(imports);
-  for(var i=keys.length-1;i>=0;i--){
-    (function(mod){chain=chain.then(function(){return window.System?window.System.import(mod):undefined;});})(keys[i]);
-  }
-  chain.then(function(){
-    if(window.cc&&window.cc.assetManager&&window.cc.assetManager.downloader){
-      var dl=window.cc.assetManager.downloader;
-      var loadScript=function(url,_o,cb){
-        var s=getRes(url);
-        if(s!=null)(0,eval)(s);
-        cb&&cb(null);
-      };
-      var loadJson=function(url,_o,cb){
-        var raw=getRes(url);
-        try{cb&&cb(null,raw!=null?JSON.parse(raw):null);}catch(e){cb&&cb(e);}
-      };
-      var loadBundle=function(url,opts,cb){
-        var baseUrl=/^(?:\\w+:\\/\\/|\\.+\\/)/.test(url)?url:'assets/'+window.cc.path.basename(url);
-        var bundleName=window.cc.path.basename(url);
-        var ver=(opts&&opts.version)||(dl.bundleVers&&dl.bundleVers[bundleName]);
-        var cfgPath=baseUrl+'/config.'+(ver?ver+'.':'')+'json';
-        var jsPath=baseUrl+'/index.'+(ver?ver+'.':'')+'js';
-        var done=0,out=null,errOut=null;
-        var finish=function(){if(++done===2) cb&&cb(errOut,out);};
-        loadJson(cfgPath,opts,function(e,data){if(e)errOut=e;out=data;if(out)out.base=baseUrl+'/';finish();});
-        loadScript(jsPath,opts,function(e){if(e)errOut=e;finish();});
-      };
-      var loadFont=function(url,_o,cb){
-        var family=url.split('/').pop().split('.')[0];
-        var data=getRes(url);
-        if(!data||typeof FontFace==='undefined'){cb&&cb(null,family);return;}
-        var ff=new FontFace(family,'url('+data+')');
-        document.fonts.add(ff);
-        ff.load().then(function(){cb&&cb(null,family);},function(){cb&&cb(null,family);});
-      };
-      var loadImg=function(url,_o,cb){
-        var img=new Image();
-        img.onload=function(){cb&&cb(null,img);};
-        img.onerror=function(){cb&&cb(new Error('Image load failed: '+url));};
-        img.src=getRes(url)||url;
-        return img;
-      };
-      var loadVideo=function(url,_o,cb){
-        var video=document.createElement('video');
-        var source=document.createElement('source');
-        video.appendChild(source);
-        var data=getRes(url);
-        if(data){
-          source.src=URL.createObjectURL(b64ToBlob(data,'video/mp4'));
-          cb&&cb(null,video);
-        }else{
-          cb&&cb(new Error('Video missing: '+url));
-        }
-      };
-      var loadText=function(url,_o,cb){cb&&cb(null,getRes(url));};
-      var loadBuf=function(url,_o,cb){var d=getRes(url);cb&&cb(null,d?b64ToBuf(d):new ArrayBuffer(0));};
-
-      if(window.cc.internal&&window.cc.internal.VideoPlayerImplManager){
-        var origGetImpl=window.cc.internal.VideoPlayerImplManager.getImpl;
-        window.cc.internal.VideoPlayerImplManager.getImpl=function(comp){
-          var impl=origGetImpl.call(this,comp);
-          if(impl&&impl.createVideoPlayer){
-            var origCreateVP=impl.createVideoPlayer;
-            impl.createVideoPlayer=function(url){
-              var data=getRes(url);
-              if(data) return origCreateVP.call(this,URL.createObjectURL(b64ToBlob(data,'video/mp4')));
-              return origCreateVP.call(this,url);
-            };
-          }
-          return impl;
-        };
-      }
-
-      dl.downloadScript=loadScript;
-      dl.register('bundle',loadBundle);
-      dl.register('.json',loadJson);
-      dl.register('.js',loadScript);
-      ['.font','.eot','.ttf','.woff','.woff2','.svg','.ttc'].forEach(function(e){dl.register(e,loadFont);});
-      ['.png','.jpg','.jpeg','.bmp','.gif','.ico','.tiff','.webp','.image'].forEach(function(e){dl.register(e,loadImg);});
-      ['.mp4','.avi','.mov','.mpg','.mpeg','.webm'].forEach(function(e){dl.register(e,loadVideo);});
-      ['.txt','.xml','.vsh','.fsh','.atlas','.tmx','.tsx','.plist','.fnt'].forEach(function(e){dl.register(e,loadText);});
-      ['.pvr','.pkm','.astc','.binary','.bin','.dbbin','.skel','.wasm'].forEach(function(e){dl.register(e,loadBuf);});
-      dl.register('default',loadText);
+  var startBoot=function(){
+    var importMapKey=findPrefix('src/import-map');
+    var imports=importMapKey?JSON.parse(res[importMapKey]).imports||{}:{};
+    var chain=Promise.resolve();
+    var keys=Object.keys(imports);
+    for(var i=keys.length-1;i>=0;i--){
+      (function(mod){chain=chain.then(function(){return window.System?window.System.import(mod):undefined;});})(keys[i]);
     }
-    var plugins=window.__PLAYABLE_COCOS_PLUGINS__||[];
-    for(var p=0;p<plugins.length;p++) evalRes('src/'+plugins[p]);
-    var indexKey=findPrefix('index.');
-    if(indexKey&&window.System) window.System.import('./'+indexKey);
-  });
+    chain.then(function(){
+      if(window.cc&&window.cc.assetManager&&window.cc.assetManager.downloader){
+        var dl=window.cc.assetManager.downloader;
+        var loadScript=function(url,_o,cb){
+          var s=getRes(url);
+          if(s!=null)(0,eval)(s);
+          cb&&cb(null);
+        };
+        var loadJson=function(url,_o,cb){
+          var raw=getRes(url);
+          try{cb&&cb(null,raw!=null?JSON.parse(raw):null);}catch(e){cb&&cb(e);}
+        };
+        var loadBundle=function(url,opts,cb){
+          var baseUrl=/^(?:\\w+:\\/\\/|\\.+\\/)/.test(url)?url:'assets/'+window.cc.path.basename(url);
+          var bundleName=window.cc.path.basename(url);
+          var ver=(opts&&opts.version)||(dl.bundleVers&&dl.bundleVers[bundleName]);
+          var cfgPath=baseUrl+'/config.'+(ver?ver+'.':'')+'json';
+          var jsPath=baseUrl+'/index.'+(ver?ver+'.':'')+'js';
+          var done=0,out=null,errOut=null;
+          var finish=function(){if(++done===2) cb&&cb(errOut,out);};
+          loadJson(cfgPath,opts,function(e,data){if(e)errOut=e;out=data;if(out)out.base=baseUrl+'/';finish();});
+          loadScript(jsPath,opts,function(e){if(e)errOut=e;finish();});
+        };
+        var loadFont=function(url,_o,cb){
+          var family=url.split('/').pop().split('.')[0];
+          var data=getRes(url);
+          if(!data||typeof FontFace==='undefined'){cb&&cb(null,family);return;}
+          var ff=new FontFace(family,'url('+data+')');
+          document.fonts.add(ff);
+          ff.load().then(function(){cb&&cb(null,family);},function(){cb&&cb(null,family);});
+        };
+        var loadImg=function(url,_o,cb){
+          var img=new Image();
+          img.onload=function(){cb&&cb(null,img);};
+          img.onerror=function(){cb&&cb(new Error('Image load failed: '+url));};
+          img.src=getRes(url)||url;
+          return img;
+        };
+        var loadVideo=function(url,_o,cb){
+          var video=document.createElement('video');
+          var source=document.createElement('source');
+          video.appendChild(source);
+          var data=getRes(url);
+          if(data){
+            source.src=URL.createObjectURL(b64ToBlob(data,'video/mp4'));
+            cb&&cb(null,video);
+          }else{
+            cb&&cb(new Error('Video missing: '+url));
+          }
+        };
+        var loadText=function(url,_o,cb){cb&&cb(null,getRes(url));};
+        var loadBuf=function(url,_o,cb){var d=getRes(url);cb&&cb(null,d?b64ToBuf(d):new ArrayBuffer(0));};
+
+        if(window.cc.internal&&window.cc.internal.VideoPlayerImplManager){
+          var origGetImpl=window.cc.internal.VideoPlayerImplManager.getImpl;
+          window.cc.internal.VideoPlayerImplManager.getImpl=function(comp){
+            var impl=origGetImpl.call(this,comp);
+            if(impl&&impl.createVideoPlayer){
+              var origCreateVP=impl.createVideoPlayer;
+              impl.createVideoPlayer=function(url){
+                var data=getRes(url);
+                if(data) return origCreateVP.call(this,URL.createObjectURL(b64ToBlob(data,'video/mp4')));
+                return origCreateVP.call(this,url);
+              };
+            }
+            return impl;
+          };
+        }
+
+        dl.downloadScript=loadScript;
+        dl.register('bundle',loadBundle);
+        dl.register('.json',loadJson);
+        dl.register('.js',loadScript);
+        ['.font','.eot','.ttf','.woff','.woff2','.svg','.ttc'].forEach(function(e){dl.register(e,loadFont);});
+        ['.png','.jpg','.jpeg','.bmp','.gif','.ico','.tiff','.webp','.image'].forEach(function(e){dl.register(e,loadImg);});
+        ['.mp4','.avi','.mov','.mpg','.mpeg','.webm'].forEach(function(e){dl.register(e,loadVideo);});
+        ['.txt','.xml','.vsh','.fsh','.atlas','.tmx','.tsx','.plist','.fnt'].forEach(function(e){dl.register(e,loadText);});
+        ['.pvr','.pkm','.astc','.binary','.bin','.dbbin','.skel','.wasm'].forEach(function(e){dl.register(e,loadBuf);});
+        dl.register('default',loadText);
+      }
+      var plugins=window.__PLAYABLE_COCOS_PLUGINS__||[];
+      for(var p=0;p<plugins.length;p++) evalRes('src/'+plugins[p]);
+      var indexKey=findPrefix('index.');
+      if(indexKey&&window.System) window.System.import('./'+indexKey);
+    });
+  };
+  if(typeof document!=='undefined'&&document.readyState==='loading'){
+    document.addEventListener('DOMContentLoaded',startBoot,{once:true});
+  }else{
+    startBoot();
+  }
 })();`;
 }
 

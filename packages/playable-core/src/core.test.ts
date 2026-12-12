@@ -1159,6 +1159,19 @@ document.getElementById('cta').addEventListener('click', () => window.playable.c
       this.registerRegistry[name] = [deps, declare];
       return;
     }
+    // Simulate SystemJS 6.x auto-import hook that fires when document.readyState === 'loading'
+    if (typeof document !== 'undefined' && document.readyState === 'loading') {
+      var scripts = document.querySelectorAll('script[src]');
+      var lastScript = scripts[scripts.length - 1];
+      if (lastScript) {
+        var loader = this;
+        var regDeps = name, regDeclare = deps;
+        setTimeout(function () {
+          loader.registerRegistry[lastScript.src] = [regDeps, regDeclare];
+          loader.import(lastScript.src);
+        }, 0);
+      }
+    }
     lastRegister = [name, deps];
   };
   proto.getRegister = function () {
